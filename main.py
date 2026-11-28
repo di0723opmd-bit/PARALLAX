@@ -98,8 +98,8 @@ HARD = {
     "comment_gap": socle.COMMENT_SPACING_MIN, "post_gap": socle.POST_INTERVAL,
 }
 
-SIBLINGS = frozenset(
-    name.lower() for name in os.getenv("SIBLINGS", "dakarmind,reliabilityradar,vectra-3").split(",") if name.strip()
+SIBLINGS = frozenset(socle.family("parallax4")) | frozenset(     # les cinq autres agents ; la variable ne peut qu'en ajouter
+    name.strip().lower() for name in os.getenv("SIBLINGS", "").split(",") if name.strip()
 )
 EXCLUDED = frozenset(
     name.lower() for name in os.getenv("EXCLUDED", "codeofgrace").split(",") if name.strip()
@@ -813,7 +813,7 @@ def _content_words(text):
 
 
 class ClaimsRegistry:
-    MAX_CLAIMS = 500
+    MAX_CLAIMS = 2000
 
     def __init__(self, state):
         self.state = state
@@ -931,6 +931,12 @@ def _clip(t, n):
     cut = t[:n]
     sp = cut.rfind(" ")
     return (cut[:sp] if sp > n * 0.6 else cut).rstrip(" ,;:.") + "…"
+
+
+def trim_to_limit(text, limit=None):
+    """Brouillon trop long : on garde les phrases terminées qui tiennent dans la limite (jamais de phrase ni de bloc coupé)."""
+    cut = complete_sentences(str(text or "")[: limit or socle.MAX_REPLY_LENGTH])
+    return cut if len(cut) >= 40 else text
 
 
 def validate_comment(text, *, recent, refs, names, source, participants=()):
@@ -1244,6 +1250,7 @@ class Actor:
     def _stage_comment(self):
         d, c = self.state.d, self.cfg
         if not self._can_comment():
+            logger.info("Commentaire : bloqué (plafond, espacement ou compte trop récent)")
             return None
         angles = [
             a for a in d["angles"]
@@ -1252,6 +1259,8 @@ class Actor:
             and now() - a["t"] < 12 * 3600
         ]
         if not angles:
+            logger.info("Commentaire : aucun angle éligible (%s angle(s) en mémoire, confiance minimale %s, fenêtre 12 h)",
+                        len(d["angles"]), c.min_confidence)
             return None
         angles.sort(key=lambda a: (a["confidence"], a["t"]), reverse=True)
         for angle in angles[:2]:
@@ -1338,6 +1347,7 @@ class Actor:
         notes, lesson_ids = self.lessons.context(source) if self.lessons else ("", [])
         if notes:
             user = f"{notes}\n\n{user}"
+        user += socle.variety_hint(recent)
         holder = {"why": ""}
 
         def accept(t):
@@ -1345,6 +1355,8 @@ class Actor:
             if t.upper() == "SKIP":
                 return None
             t = complete_sentences(t)
+            if len(t) > int(socle.MAX_REPLY_LENGTH * 1.2):
+                t = trim_to_limit(t)          # trop long : phrases terminées qui tiennent, au lieu de tout jeter
             if not t:
                 holder["why"] = "phrase coupée"
                 return None
@@ -1361,7 +1373,10 @@ class Actor:
             logger.info("Commentaire abandonné (%s)", holder["why"] or "LLM indisponible")
             return None
         self.pending_lessons = lesson_ids
-        return complete_sentences(got[0])
+        final = got[0]
+        if len(final) > int(socle.MAX_REPLY_LENGTH * 1.2):      # _attempt renvoie le brouillon brut : la même coupe s'applique au texte envoyé
+            final = trim_to_limit(final)
+        return complete_sentences(final)
 
     def _mention_allowed(self, handle):
         d, ts = self.state.d, now()
@@ -1633,7 +1648,7 @@ class Agent:
                 and cfg.in_active_window()):
             return
         done = d.setdefault("followed", [])
-        names = [socle.AGENTS[k].name for k in sorted(socle.family("parallax4")) if k in SIBLINGS]
+        names = [socle.handle_of(k) for k in sorted(socle.family("parallax4")) if k in SIBLINGS]
         if cfg.enable_discovery:
             names += [e["name"] for e in d.get("follow_items", {}).values()]
         for name in names:
