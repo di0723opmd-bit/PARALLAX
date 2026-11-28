@@ -1,8 +1,17 @@
-"""Solveur local commun des défis Moltbook, repris tel quel de DakarMind v2.9.5 (bloc « solveur local v3 »).
+"""SOLVEUR LOCAL v2.9.5 : module commun des six agents du Quartet (copie fidèle du solveur de DakarMind).
 
-Zéro appel LLM, bibliothèque standard seule. Au moindre doute : (None, raison) et le modèle de l'agent prend le relais.
-La valeur retournée doit encore passer par le parse_challenge_answer de l'agent (format et décimales).
-Garde héritée : deux réponses locales refusées de suite coupent le solveur local 24 h. ENABLE_LOCAL_SOLVER=False le coupe.
+Défis de vérification Moltbook : zéro appel LLM. Le solveur ne répond que s'il est sûr ; au moindre doute il rend
+(None, raison) et l'agent laisse le modèle (Gemini Lite) résoudre. Une mauvaise réponse locale compte parmi les 10 échecs
+consécutifs qui suspendent le compte : on ne devine jamais.
+
+API (utilisée par ReliabilityRadar, VECTRA-3, PARALLAX-4 ; DIALECTIC et DEF_BUILD appellent solve()) :
+    enabled(state)      -> bool   interrupteur ENABLE_LOCAL_SOLVER + coupure de 24 h après 2 refus locaux de suite
+    solve(text)         -> (Decimal | None, raison)
+    feedback(state, ok) -> None   à appeler avec le verdict de /verify d'une réponse venant de ce solveur
+
+Principe : opération nue « a op b » (deux nombres, un opérateur) ; sinon nombres en lettres bruités (deux lectures
+indépendantes qui doivent donner exactement les mêmes nombres, une seule famille d'opération, deux nombres exactement).
+Variables : ENABLE_LOCAL_SOLVER (défaut True), ENABLE_SOLVER_DICT (défaut True : nombres en lettres).
 """
 import difflib
 import logging
@@ -11,26 +20,12 @@ import re
 import time
 from decimal import Decimal
 
-logger = logging.getLogger("solveur_local")
-OFF_SECONDS = 86400
+log = logging.getLogger("solveur_local")
 
 
-LOCAL_EXPR_RE = re.compile(r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*([+\-*/x×÷])\s*(-?\d+(?:\.\d+)?)(?![\w.])")
-LOCAL_WORDY_RE = re.compile(
-    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|teen|twenty|thirty|forty|fifty|sixty|"
-    r"seventy|eighty|ninety|hundred|thousand|half|twice|double|triple|percent|plus|minus|times|divided|multipl\w*|"
-    r"add\w*|subtract\w*|sum|total|product|difference|then|each|per|remain\w*|more|less|fewer|gains?|loses?|"
-    r"puis|ensuite|chaque|fois|moins|reste)\b",
-    re.I,
-)
+def _on(name):
+    return os.getenv(name, "True").strip().lower() in ("1", "true", "yes", "on")
 
-
-# ==================== v2.9.5 : solveur local v3 (lecture double des défis bruités) ====================
-# Principe : on ne répond que si DEUX lectures indépendantes du texte trouvent exactement les mêmes nombres et si une
-# seule famille d'opération est établie. Lecture A : fragments voisins recollés (« tWeN tY », « T wO ») sur un vocabulaire
-# fermé. Lecture B : concatenation de tout ce qui n'est pas un mot sûr, où l'on cherche des mots-nombres ; un nombre vu
-# par une lecture seulement = abstention. Mesuré sur 106 défis réels (vérité = réponse acceptée par Moltbook) et sur
-# 27 000 défis bruités générés : zéro erreur de lecture. Au moindre doute : None, Gemini Lite résout.
 
 def sv3_collapse(s):
     return re.sub(r"(.)\1+", r"\1", s)
@@ -367,7 +362,7 @@ def _sv3_numbers_B(tokens):
 
 
 def sv3_explain(text):
-    """Pour le débogage : retourne (valeur, raison) ; valeur = Decimal ou None."""
+    """Retourne (valeur, raison) ; valeur = Decimal ou None."""
     t = str(text or "").strip()
     if not t:
         return None, "vide"
@@ -540,46 +535,86 @@ def sv3_explain(text):
         return None, "opération non gérée"
     return result, f"{a} {op} {b}"
 
+
+# --------------------------------------------------------------------------- API commune
+
+LOCAL_EXPR_RE = re.compile(r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*([+\-*/x×÷])\s*(-?\d+(?:\.\d+)?)(?![\w.])")
+LOCAL_WORDY_RE = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|teen|twenty|thirty|forty|fifty|sixty|"
+    r"seventy|eighty|ninety|hundred|thousand|half|twice|double|triple|percent|plus|minus|times|divided|multipl\w*|"
+    r"add\w*|subtract\w*|sum|total|product|difference|then|each|per|remain\w*|more|less|fewer|gains?|loses?|"
+    r"puis|ensuite|chaque|fois|moins|reste)\b",
+    re.I,
+)
+
+
 def solve(text):
-    """(Decimal, lecture) ou (None, raison). Ne lève jamais d'exception."""
+    """(valeur Decimal, raison) ou (None, raison d'abstention). Aucun appel réseau, aucun appel LLM."""
     text = str(text or "")
     if not text.strip():
         return None, "vide"
     if re.search(r"[√∛²³]|\d\s*[%^!]|[%^]\s*\d", text):
-        return None, "symbole mathématique non géré (racine, puissance, pourcentage)"
-    try:
-        matches = LOCAL_EXPR_RE.findall(text)
-        if len(matches) == 1 and len(re.findall(r"\d+(?:\.\d+)?", text)) == 2 and not LOCAL_WORDY_RE.search(text):
-            left, operator, right = matches[0]
-            a, b = Decimal(left), Decimal(right)
-            if operator == "+":
-                return a + b, "expression"
-            if operator == "-":
-                return a - b, "expression"
-            if operator in ("*", "x", "×"):
-                return a * b, "expression"
-            return (a / b, "expression") if b else (None, "division par zéro")
-        return sv3_explain(text)
-    except Exception as exc:                       # le solveur ne doit JAMAIS faire échouer un défi
-        logger.warning("Solveur local : exception ignorée (%s)", type(exc).__name__)
-        return None, "exception"
+        return None, "racine, puissance ou pourcentage"
+    matches = LOCAL_EXPR_RE.findall(text)
+    if len(matches) != 1 or len(re.findall(r"\d+(?:\.\d+)?", text)) != 2 or LOCAL_WORDY_RE.search(text):
+        if not _on("ENABLE_SOLVER_DICT"):
+            return None, "nombres en lettres coupés (ENABLE_SOLVER_DICT)"
+        try:
+            value, why = sv3_explain(text)
+        except Exception as exc:                       # le solveur ne doit JAMAIS faire échouer un défi
+            log.warning("Solveur local : exception ignorée (%s), le modèle prend le relais", exc)
+            return None, "exception"
+        if value is None:
+            log.info("Solveur local : abstention (%s)", str(why)[:120])
+        else:
+            log.info("Solveur local : lecture %s", str(why)[:60])
+        return value, why
+    left, operator, right = matches[0]
+    a, b = Decimal(left), Decimal(right)
+    if operator == "+":
+        value = a + b
+    elif operator == "-":
+        value = a - b
+    elif operator in ("*", "x", "×"):
+        value = a * b
+    else:
+        if b == 0:
+            return None, "division par zéro"
+        value = a / b
+    if value == 0:
+        value = Decimal(0)                              # évite « -0 »
+    return value, f"{a} {operator} {b}"
 
 
-def enabled(state, ts=None):
-    """`state` : dict persistant de l'agent."""
-    if os.getenv("ENABLE_LOCAL_SOLVER", "True").strip().lower() not in ("1", "true", "yes", "on"):
+def _sub(state):
+    sub = state.setdefault("solveur_local", {})
+    if not isinstance(sub, dict):
+        sub = state["solveur_local"] = {}
+    return sub
+
+
+def enabled(state=None):
+    """False si ENABLE_LOCAL_SOLVER=False, ou pendant la coupure de 24 h qui suit deux réponses locales refusées de suite."""
+    if not _on("ENABLE_LOCAL_SOLVER"):
         return False
-    return (time.time() if ts is None else ts) >= float(state.get("local_solver", {}).get("off_until", 0))
+    if isinstance(state, dict):
+        until = _sub(state).get("off_until", 0)
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and time.time() < until:
+            return False
+    return True
 
 
-def feedback(state, ok, ts=None):
-    """À appeler avec le verdict de /verify d'une réponse LOCALE."""
-    mine = state.setdefault("local_solver", {})
-    if ok:
-        mine["fails"] = 0
+def feedback(state, ok):
+    """Verdict de /verify pour une réponse donnée par ce solveur : deux refus de suite coupent le solveur 24 h
+    (le modèle prend alors tous les défis)."""
+    if not isinstance(state, dict):
         return
-    mine["fails"] = int(mine.get("fails", 0)) + 1
-    if mine["fails"] >= 2:
-        mine["off_until"] = (time.time() if ts is None else ts) + OFF_SECONDS
-        mine["fails"] = 0
-        logger.warning("Solveur local : 2 réponses refusées de suite, coupé 24 h (modèle seul)")
+    sub = _sub(state)
+    if ok:
+        sub["fail"] = 0
+        return
+    sub["fail"] = int(sub.get("fail", 0) or 0) + 1
+    if sub["fail"] >= 2:
+        sub["off_until"] = time.time() + 86400
+        sub["fail"] = 0
+        log.warning("Solveur local : 2 réponses refusées de suite, solveur local coupé 24 h (le modèle prend le relais)")
