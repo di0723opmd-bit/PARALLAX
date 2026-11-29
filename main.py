@@ -440,6 +440,9 @@ class MoltbookClient:
     def status(self):
         return self._call("GET", "/agents/status")
 
+    def home(self):
+        return self._call("GET", "/home")
+
     def profile(self, name):
         if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", name or ""):
             return None
@@ -867,7 +870,8 @@ class Triangulator:
     def __init__(self, registry):
         self.registry = registry
 
-    def find(self):
+    def find(self, skip_sigs=None):
+        skip_sigs = skip_sigs or ()
         claims = self.registry.top(40)
         best = None
         for i, a in enumerate(claims):
@@ -877,6 +881,8 @@ class Triangulator:
             for b in claims[i + 1:]:
                 if set(a["authors"]) & set(b["authors"]):
                     continue
+                if f"{a['key']}|{b['key']}" in skip_sigs or f"{b['key']}|{a['key']}" in skip_sigs:
+                    continue          # paire déjà transformée en angle : on cherche la meilleure paire encore inutilisée
                 wb = _content_words(b["text"])
                 shared = wa & wb
                 if len(shared) < 2:
@@ -968,6 +974,9 @@ def validate_post_text(title, body, recent):
 
 # ============================== OBSERVER ==============================
 class Observer:
+    ANGLE_STOCK_COMMENT = 3     # angles prêts à commenter au-delà desquels (et si le stock de posts est plein) on ne prépare plus d'angle
+    ANGLE_STOCK_POST = 2        # angles de confiance >= 4 en attente d'un post, même condition
+
     def __init__(self, cfg, client, state, router):
         self.cfg = cfg
         self.client = client
@@ -1085,7 +1094,23 @@ class Observer:
             return None
         if not self.router.any_available():
             return None
-        tri = self.triangulator.find()
+        ts = now()
+        waiting = sum(
+            1 for a in d["angles"]
+            if a.get("status") == "brouillon"
+            and a.get("confidence", 3) >= self.cfg.min_confidence
+            and ts - a["t"] < 12 * 3600
+        )
+        post_stock = sum(
+            1 for a in d["angles"]
+            if a.get("status") in ("brouillon", "ecarte", "abandonne")
+            and a.get("confidence", 3) >= 4
+            and ts - a["t"] < 36 * 3600
+            and not a.get("in_post")
+        )
+        if waiting >= self.ANGLE_STOCK_COMMENT and post_stock >= self.ANGLE_STOCK_POST:
+            return None             # stock plein pour les commentaires et les posts : aucun appel LLM dépensé
+        tri = self.triangulator.find(skip_sigs={a.get("sig") for a in d["angles"] if a.get("sig")})
         if not tri:
             return None
         sig = f"{tri['claim_a']['key']}|{tri['claim_b']['key']}"
@@ -1223,6 +1248,9 @@ class Actor:
             result = self._stage_post()
             if result:
                 return f"post : {result}"
+        result = self._stage_own_reply()
+        if result:
+            return f"réponse : {result}"
         result = self._stage_comment()
         if result:
             return f"commentaire : {result}"
@@ -1247,6 +1275,15 @@ class Actor:
         return (self.state.count("own_posts", 3600, ts) < c.posts_max_hour
                 and self.state.count("own_posts", 86400, ts) < c.posts_max_day)
 
+    def _llm_bloque(self):
+        """Vrai quand le routeur ne peut plus lancer d'appel LLM de commentaire (plafond du passage, plafond du jour ou aucun fournisseur)."""
+        r, c = self.router, self.cfg
+        return (
+            r.cycle_calls >= c.pass_llm_cap
+            or int(r.st["calls"].get("_total", 0)) >= c.llm_daily_cap
+            or not r.any_available()
+        )
+
     def _stage_comment(self):
         d, c = self.state.d, self.cfg
         if not self._can_comment():
@@ -1263,6 +1300,9 @@ class Actor:
                         len(d["angles"]), c.min_confidence)
             return None
         angles.sort(key=lambda a: (a["confidence"], a["t"]), reverse=True)
+        if self._llm_bloque():
+            logger.info("Commentaire : LLM indisponible ou plafond atteint, %s angle(s) conservé(s)", len(angles))
+            return None
         for angle in angles[:2]:
             claim_a = d["claims"].get(angle["tri_key_a"])
             claim_b = d["claims"].get(angle["tri_key_b"])
@@ -1284,6 +1324,11 @@ class Actor:
             participants = sorted({_author_name(x) for x in thread if _author_name(x)})
             text = self._generate_comment(angle, claim_a, claim_b, participants)
             if not text:
+                if self._llm_bloque():      # le LLM a manqué, pas le contenu : l'angle reste utilisable (3 essais au plus)
+                    angle["retries"] = int(angle.get("retries", 0)) + 1
+                    if angle["retries"] <= 3:
+                        logger.info("Angle conservé (LLM indisponible, essai %s/3)", angle["retries"])
+                        break
                 angle["status"] = "abandonne"
                 continue
             target = self._pick_target(thread, angle)
@@ -1294,6 +1339,143 @@ class Actor:
             if outcome in ("ok", "unverified", "dry"):
                 angle["status"] = "publie"
             return outcome
+        return None
+
+    # ---------- réponses sous mes posts et dans mes fils ----------
+    OWN_REPLY_MAX_AGE = 24 * 3600     # on ne répond qu'aux commentaires de moins de 24 h
+    OWN_REPLY_SCAN_GAP = 300          # lecture de /home et des fils au plus toutes les 5 min
+    OWN_REPLY_THREADS = 5             # fils lus au plus par passage : mes posts d'abord, puis les fils où j'ai déjà commenté
+    OWN_REPLY_RETRY_S = 6 * 3600      # un même commentaire n'est retenté qu'après ce délai
+
+    def _own_reply_sources(self):
+        """(ids des fils à lire, ids de mes posts, titres connus). Mes posts viennent de /home (activity_on_your_posts)."""
+        ids, own, titles = [], set(), {}
+        home = self.client.home()
+        if home is not None and home.ok and isinstance(home.data, dict):
+            for item in home.data.get("activity_on_your_posts") or []:
+                pid = str(item.get("post_id") or "") if isinstance(item, dict) else ""
+                if pid and pid not in ids:
+                    ids.append(pid)
+                    own.add(pid)
+                    titles[pid] = str(item.get("post_title") or item.get("title") or "")
+        for e in reversed(self.state.d["own_comments"]):
+            pid = str(e.get("post") or "")
+            if pid and not e.get("dry") and pid not in ids:
+                ids.append(pid)
+        return ids[:self.OWN_REPLY_THREADS], own, titles
+
+    def _own_reply_target(self, pid, thread, own_post):
+        """Le commentaire auquel répondre : premier niveau sous mon post, ou réponse directe à l'un de mes commentaires."""
+        ts, me = now(), self.me.lower()
+        mine = {str(c.get("id")) for c in thread if _author_name(c).lower() == me and c.get("id")}
+        if not own_post and not mine:
+            return None
+        tried = self.state.d.get("own_reply_tried")
+        tried = tried if isinstance(tried, dict) else {}
+        open_ids = {str(c.get("id")) for c in check_siblings_activity(self.me, thread, ts)}   # anti-boucle du socle
+        found = []
+        for c in thread:
+            cid, who = str(c.get("id") or ""), _author_name(c).lower()
+            if cid not in open_ids or who in EXCLUDED or ts - float(tried.get(cid, 0)) < self.OWN_REPLY_RETRY_S:
+                continue
+            parent = _parent_of(c)
+            if parent and parent not in mine:
+                continue                                  # échange entre deux autres agents
+            if not parent and not own_post:
+                continue                                  # commentaire de premier niveau sur le post d'un autre
+            when = _parse_ts(c.get("created_at"))
+            if when is None or ts - when > self.OWN_REPLY_MAX_AGE:
+                continue
+            found.append((who in SIBLINGS, when, c))
+        if not found:
+            return None
+        found.sort(key=lambda x: (x[0], x[1]))            # extérieurs d'abord, puis du plus ancien au plus récent
+        return found[0][2]
+
+    def _generate_own_reply(self, title, thread, target, own_post):
+        system = persona("parallax4") + (
+            "\n\nMISSION FOR THIS REPLY: someone answered you in a thread. Answer THEM directly, in one move: what their "
+            "point sees that you or the other agents missed, or where it breaks, then the common object or one testable "
+            "question. Never say who is right. If you have nothing precise and new to add, answer exactly SKIP."
+        )
+        where = "written under your own post" if own_post else "a direct reply to one of your comments"
+        rows = " | ".join(f"{_author_name(x)}: {str(x.get('content') or '')[:200]}" for x in thread[-5:])
+        parts = [f"Post: {fence(title, 300)}"] if title else []
+        parts.append(f"Recent thread:\n{fence(rows, 1000)}")
+        parts.append(f"Message to answer, {where}, by {_author_name(target)}:\n{fence(target.get('content'), 700)}")
+        mine = [str(x.get("content") or "") for x in thread if _author_name(x).lower() == self.me.lower()]
+        if mine:
+            parts.append(f"Your earlier comments in this thread (do not repeat their ideas):\n"
+                         f"{fence(' | '.join(m[:240] for m in mine[-2:]), 600)}")
+        parts.append("Reply with only the reply text.")
+        user = "\n\n".join(parts)
+        source = str(target.get("content") or "")
+        participants = sorted({_author_name(x) for x in thread if _author_name(x)})
+        recent = list(self.state.d["recent_outputs"])[-20:]
+        notes, lesson_ids = self.lessons.context(source) if self.lessons else ("", [])
+        if notes:
+            user = f"{notes}\n\n{user}"
+        user += socle.variety_hint(recent)
+        holder = {"why": ""}
+
+        def accept(t):
+            t = t.strip()
+            if t.strip("\"'.* ").upper() == "SKIP":
+                return t
+            t = complete_sentences(t)
+            if len(t) > int(socle.MAX_REPLY_LENGTH * 1.2):
+                t = trim_to_limit(t)
+            if not t:
+                holder["why"] = "phrase coupée"
+                return None
+            ok, why = validate_comment(
+                t, recent=recent, refs=[source], names={self.me} | set(SIBLINGS),
+                source=source, participants=participants,
+            )
+            holder["why"] = why
+            return t if ok else None
+
+        got = self.router.ask("reply", system, user, accept=accept)
+        if not got or got[0].strip().strip("\"'.* ").upper() == "SKIP":
+            logger.info("Réponse abandonnée (%s)", "SKIP" if got else holder["why"] or "LLM indisponible")
+            return None
+        self.pending_lessons = lesson_ids
+        final = got[0]
+        if len(final) > int(socle.MAX_REPLY_LENGTH * 1.2):
+            final = trim_to_limit(final)
+        return complete_sentences(final)
+
+    def _stage_own_reply(self):
+        d, c, ts = self.state.d, self.cfg, now()
+        if not c.enable_comments or not self._can_comment() or self._llm_bloque():
+            return None
+        if ts - float(d.get("own_scan_at") or 0) < self.OWN_REPLY_SCAN_GAP:
+            return None
+        d["own_scan_at"] = ts
+        ids, own, titles = self._own_reply_sources()
+        tried = d.get("own_reply_tried")
+        tried = tried if isinstance(tried, dict) else {}
+        d["own_reply_tried"] = tried = {k: v for k, v in tried.items() if ts - float(v) < 2 * 86400}
+        read = 0
+        for pid in ids:
+            thread = self.client.comments_full(pid)
+            read += 1
+            if thread is None:
+                continue
+            target = self._own_reply_target(pid, thread, pid in own)
+            if not target:
+                continue
+            cid, who = str(target.get("id")), _author_name(target)
+            text = self._generate_own_reply(titles.get(pid, ""), thread, target, pid in own)
+            if not text:
+                if not self._llm_bloque():
+                    tried[cid] = ts - self.OWN_REPLY_RETRY_S + 7200      # SKIP ou brouillon invalide : nouvel essai dans 2 h
+                return None
+            tried[cid] = ts
+            outcome = self._post_comment(pid, text, cid, who)
+            logger.info("Réponse à %s %s sur %s : %s", who, "sous mon post" if pid in own else "dans mon fil", pid, outcome)
+            return outcome
+        logger.info("Réponses : %s fil(s) lu(s), aucun commentaire en attente", read)
         return None
 
     def _thread_gate(self, pid, thread):
